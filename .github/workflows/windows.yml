@@ -1,0 +1,36 @@
+name: Build for Windows
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Get the code
+        uses: actions/checkout@v4
+
+      - name: Download the chess library
+        run: |
+          curl -fsSL -o src/chess.hpp "https://raw.githubusercontent.com/Disservin/chess-library/e6ef6b7a54a38534864f4cdafe8354162cd3e23e/include/chess.hpp"
+          echo "de387ae9e154a46d05416fbb147a05028ac33473d35514dca38a121e25bec6aa  src/chess.hpp" | sha256sum -c -
+
+      - name: Build engine.exe
+        run: g++ -std=c++17 -O3 -static src/main.cpp -o engine.exe
+
+      - name: Quick test
+        run: |
+          printf "uci\nisready\nposition startpos\nperft 3\ngo depth 5\nquit\n" | ./engine.exe | tee out.txt
+          grep -q "uciok" out.txt
+          grep -q "nodes 8902" out.txt
+          grep -q "^bestmove" out.txt
+
+      - name: Save the engine file
+        uses: actions/upload-artifact@v4
+        with:
+          name: engine-windows
+          path: engine.exe
