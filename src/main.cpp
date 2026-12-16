@@ -1,17 +1,15 @@
-// Chess engine - Stage 1: UCI skeleton + perft test.
-// The engine currently plays a random legal move. Real search comes in Stage 2.
+// Chess engine - Stage 2: UCI interface, perft test, search.
 
 #include <iostream>
-#include <random>
 #include <sstream>
 #include <string>
-#include <vector>
 
 #include "chess.hpp"
+#include "search.hpp"
 
 using namespace chess;
 
-static const char* ENGINE_NAME = "OurEngine 0.1";
+static const char* ENGINE_NAME = "OurEngine 0.2";
 
 // Counts every possible sequence of legal moves to a given depth.
 // The result is compared to official known numbers to prove that
@@ -31,16 +29,6 @@ static unsigned long long perft(Board& board, int depth) {
         board.unmakeMove(move);
     }
     return nodes;
-}
-
-static std::string pickMove(Board& board, std::mt19937& rng) {
-    Movelist moves;
-    movegen::legalmoves(moves, board);
-    if (moves.empty()) {
-        return "0000";
-    }
-    std::uniform_int_distribution<int> dist(0, static_cast<int>(moves.size()) - 1);
-    return uci::moveToUci(moves[dist(rng)]);
 }
 
 static void handlePosition(Board& board, std::istringstream& in) {
@@ -66,9 +54,25 @@ static void handlePosition(Board& board, std::istringstream& in) {
     }
 }
 
+static engine::Limits parseGo(std::istringstream& in) {
+    engine::Limits limits;
+    std::string token;
+    while (in >> token) {
+        if (token == "wtime") in >> limits.wtime;
+        else if (token == "btime") in >> limits.btime;
+        else if (token == "winc") in >> limits.winc;
+        else if (token == "binc") in >> limits.binc;
+        else if (token == "movestogo") in >> limits.movestogo;
+        else if (token == "movetime") in >> limits.movetime;
+        else if (token == "depth") in >> limits.depth;
+        else if (token == "infinite") limits.infinite = true;
+    }
+    return limits;
+}
+
 int main() {
     Board board;
-    std::mt19937 rng(std::random_device{}());
+    engine::Searcher searcher;
     std::string line;
 
     while (std::getline(std::cin, line)) {
@@ -84,10 +88,13 @@ int main() {
             std::cout << "readyok" << std::endl;
         } else if (command == "ucinewgame") {
             board.setFen(constants::STARTPOS);
+            searcher.newGame();
         } else if (command == "position") {
             handlePosition(board, in);
         } else if (command == "go") {
-            std::cout << "bestmove " << pickMove(board, rng) << std::endl;
+            const engine::Limits limits = parseGo(in);
+            const std::string bestMove = searcher.think(board, limits);
+            std::cout << "bestmove " << bestMove << std::endl;
         } else if (command == "perft") {
             int depth = 1;
             in >> depth;
