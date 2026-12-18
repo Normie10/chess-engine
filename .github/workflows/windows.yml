@@ -20,11 +20,11 @@ jobs:
           echo "de387ae9e154a46d05416fbb147a05028ac33473d35514dca38a121e25bec6aa  src/chess.hpp" | sha256sum -c -
 
       - name: Build engine.exe
-        run: g++ -std=c++17 -O3 -static src/main.cpp -o engine.exe
+        run: g++ -std=c++17 -O3 -static -pthread src/main.cpp -o engine.exe -Wl,-Bstatic,--whole-archive -lwinpthread -Wl,--no-whole-archive
 
       - name: Quick test
         run: |
-          printf "uci\nisready\nposition startpos\nperft 3\ngo depth 5\nquit\n" | ./engine.exe | tee out.txt
+          (printf "uci\nisready\nposition startpos\nperft 3\ngo depth 5\n"; sleep 3; printf "quit\n") | ./engine.exe | tee out.txt
           grep -q "uciok" out.txt
           grep -q "nodes 8902" out.txt
           grep -q "^bestmove" out.txt
