@@ -1,0 +1,72 @@
+name: Strength test
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "previous = new version against an older version, stockfish = against limited Stockfish"
+        required: true
+        default: "previous"
+        type: choice
+        options:
+          - previous
+          - stockfish
+      baseline:
+        description: "Older version to compare with (a tag such as v0.2). Used only in mode previous"
+        required: true
+        default: "v0.2"
+      stockfish_elo:
+        description: "Strength of Stockfish (1320 to 3190). Used only in mode stockfish"
+        required: true
+        default: "2000"
+      games:
+        description: "Number of games (an even number)"
+        required: true
+        default: "100"
+      movetime:
+        description: "Milliseconds per move"
+        required: true
+        default: "100"
+
+jobs:
+  match:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Get the code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Build the new version
+        run: |
+          make
+          cp engine engine_new
+
+      - name: Build the older version
+        if: ${{ inputs.mode == 'previous' }}
+        run: |
+          git worktree add ../older "${{ inputs.baseline }}"
+          (cd ../older && make && cp engine "$GITHUB_WORKSPACE/engine_old")
+
+      - name: Install the tools
+        run: |
+          pip install chess
+          if [ "${{ inputs.mode }}" == "stockfish" ]; then sudo apt-get update && sudo apt-get install -y stockfish; fi
+
+      - name: Play the games against the older version
+        if: ${{ inputs.mode == 'previous' }}
+        run: |
+          python3 tools/match.py --new ./engine_new --old ./engine_old \
+            --games ${{ inputs.games }} --movetime ${{ inputs.movetime }} --summary summary.md
+
+      - name: Play the games against Stockfish
+        if: ${{ inputs.mode == 'stockfish' }}
+        run: |
+          python3 tools/match.py --new ./engine_new --stockfish --sf-elo ${{ inputs.stockfish_elo }} \
+            --games ${{ inputs.games }} --movetime ${{ inputs.movetime }} --summary summary.md
+
+      - name: Show the result
+        if: always()
+        run: |
+          if [ -f summary.md ]; then cat summary.md >> "$GITHUB_STEP_SUMMARY"; fi
