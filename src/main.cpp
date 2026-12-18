@@ -1,15 +1,17 @@
-// Chess engine - Stage 2: UCI interface, perft test, search.
+// Chess engine - Stage 3: UCI interface (with "stop" and threads), perft test, search.
 
+#include <cstdlib>
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <thread>
 
 #include "chess.hpp"
 #include "search.hpp"
 
 using namespace chess;
 
-static const char* ENGINE_NAME = "OurEngine 0.2";
+static const char* ENGINE_NAME = "OurEngine 0.3";
 
 // Counts every possible sequence of legal moves to a given depth.
 // The result is compared to official known numbers to prove that
@@ -73,35 +75,66 @@ static engine::Limits parseGo(std::istringstream& in) {
 int main() {
     Board board;
     engine::Searcher searcher;
-    std::string line;
+    std::thread worker;          // the search runs here, so we can still read "stop"
+    bool searchIsInfinite = false;
 
+    auto stopSearch = [&]() {
+        searcher.requestStop();
+        if (worker.joinable()) worker.join();
+    };
+
+    std::string line;
     while (std::getline(std::cin, line)) {
         std::istringstream in(line);
         std::string command;
         in >> command;
 
         if (command == "uci") {
-            std::cout << "id name " << ENGINE_NAME << "\n";
-            std::cout << "id author Our Team\n";
-            std::cout << "uciok" << std::endl;
+            engine::out(std::string("id name ") + ENGINE_NAME +
+                        "\nid author Our Team"
+                        "\noption name Hash type spin default 32 min 1 max 1024"
+                        "\nuciok");
         } else if (command == "isready") {
-            std::cout << "readyok" << std::endl;
+            engine::out("readyok");
+        } else if (command == "setoption") {
+            std::string token, name, value;
+            in >> token;  // "name"
+            while (in >> token && token != "value") name += (name.empty() ? "" : " ") + token;
+            in >> value;
+            if (name == "Hash") {
+                stopSearch();
+                searcher.setHashMB(std::atoi(value.c_str()));
+            }
         } else if (command == "ucinewgame") {
+            stopSearch();
             board.setFen(constants::STARTPOS);
             searcher.newGame();
         } else if (command == "position") {
             handlePosition(board, in);
         } else if (command == "go") {
+            stopSearch();
+            searcher.clearStop();
             const engine::Limits limits = parseGo(in);
-            const std::string bestMove = searcher.think(board, limits);
-            std::cout << "bestmove " << bestMove << std::endl;
+            searchIsInfinite            = limits.infinite;
+            Board searchBoard           = board;  // the search works on its own copy
+            worker = std::thread([&searcher, searchBoard, limits]() mutable {
+                const std::string bestMove = searcher.think(searchBoard, limits);
+                engine::out("bestmove " + bestMove);
+            });
+        } else if (command == "stop") {
+            stopSearch();
         } else if (command == "perft") {
             int depth = 1;
             in >> depth;
-            std::cout << "nodes " << perft(board, depth) << std::endl;
+            engine::out("nodes " + std::to_string(perft(board, depth)));
         } else if (command == "quit") {
             break;
         }
     }
+
+    // A normal search is allowed to finish (its move is still printed);
+    // an infinite one must be stopped, otherwise we would wait forever.
+    if (searchIsInfinite) searcher.requestStop();
+    if (worker.joinable()) worker.join();
     return 0;
 }
