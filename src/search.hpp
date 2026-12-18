@@ -1,21 +1,27 @@
-// Stage 2: evaluation + search.
+// Stage 3: search. (The evaluation lives in evaluate.hpp.)
 //
-// Evaluation: material + piece-square tables (tapered king) + bishop pair.
-// Search:     negamax alpha-beta with iterative deepening, transposition table,
-//             quiescence search, move ordering (hash move, captures, killers,
-//             history), null-move pruning, late move reductions, check extension.
+// Search:  negamax alpha-beta with iterative deepening, transposition table,
+//          quiescence search, move ordering (hash move, captures, killers,
+//          history), null-move pruning, late move reductions, check extension.
+// Clock:   plans its time, stops early on easy moves, can be stopped at any
+//          moment from another thread ("stop" command).
 
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include <mutex>
+#include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "chess.hpp"
+#include "evaluate.hpp"
 
 namespace engine {
 
@@ -26,158 +32,56 @@ constexpr int MATE       = 31000;
 constexpr int MAX_PLY    = 100;
 constexpr int MATE_BOUND = MATE - MAX_PLY;
 
-// ---------------------------------------------------------------------------
-// Evaluation
-// ---------------------------------------------------------------------------
-
-// Order: pawn, knight, bishop, rook, queen, king
-constexpr int PIECE_VALUE[6] = {100, 320, 330, 500, 900, 0};
-
-// Tables are written from White's point of view, rank 8 first (a8 = first number).
-constexpr int PST[6][64] = {
-    // pawn
-    {0,  0,  0,  0,   0,   0,  0,  0,
-     50, 50, 50, 50,  50,  50, 50, 50,
-     10, 10, 20, 30,  30,  20, 10, 10,
-     5,  5,  10, 25,  25,  10, 5,  5,
-     0,  0,  0,  20,  20,  0,  0,  0,
-     5,  -5, -10, 0,  0,  -10, -5, 5,
-     5,  10, 10, -20, -20, 10, 10, 5,
-     0,  0,  0,  0,   0,   0,  0,  0},
-    // knight
-    {-50, -40, -30, -30, -30, -30, -40, -50,
-     -40, -20, 0,   0,   0,   0,   -20, -40,
-     -30, 0,   10,  15,  15,  10,  0,   -30,
-     -30, 5,   15,  20,  20,  15,  5,   -30,
-     -30, 0,   15,  20,  20,  15,  0,   -30,
-     -30, 5,   10,  15,  15,  10,  5,   -30,
-     -40, -20, 0,   5,   5,   0,   -20, -40,
-     -50, -40, -30, -30, -30, -30, -40, -50},
-    // bishop
-    {-20, -10, -10, -10, -10, -10, -10, -20,
-     -10, 0,   0,   0,   0,   0,   0,   -10,
-     -10, 0,   5,   10,  10,  5,   0,   -10,
-     -10, 5,   5,   10,  10,  5,   5,   -10,
-     -10, 0,   10,  10,  10,  10,  0,   -10,
-     -10, 10,  10,  10,  10,  10,  10,  -10,
-     -10, 5,   0,   0,   0,   0,   5,   -10,
-     -20, -10, -10, -10, -10, -10, -10, -20},
-    // rook
-    {0,  0,  0,  0,  0,  0,  0,  0,
-     5,  10, 10, 10, 10, 10, 10, 5,
-     -5, 0,  0,  0,  0,  0,  0,  -5,
-     -5, 0,  0,  0,  0,  0,  0,  -5,
-     -5, 0,  0,  0,  0,  0,  0,  -5,
-     -5, 0,  0,  0,  0,  0,  0,  -5,
-     -5, 0,  0,  0,  0,  0,  0,  -5,
-     0,  0,  0,  5,  5,  0,  0,  0},
-    // queen
-    {-20, -10, -10, -5, -5, -10, -10, -20,
-     -10, 0,   0,   0,  0,  0,   0,   -10,
-     -10, 0,   5,   5,  5,  5,   0,   -10,
-     -5,  0,   5,   5,  5,  5,   0,   -5,
-     0,   0,   5,   5,  5,  5,   0,   -5,
-     -10, 5,   5,   5,  5,  5,   0,   -10,
-     -10, 0,   5,   0,  0,  0,   0,   -10,
-     -20, -10, -10, -5, -5, -10, -10, -20},
-    // king, middlegame
-    {-30, -40, -40, -50, -50, -40, -40, -30,
-     -30, -40, -40, -50, -50, -40, -40, -30,
-     -30, -40, -40, -50, -50, -40, -40, -30,
-     -30, -40, -40, -50, -50, -40, -40, -30,
-     -20, -30, -30, -40, -40, -30, -30, -20,
-     -10, -20, -20, -20, -20, -20, -20, -10,
-     20,  20,  0,   0,   0,   0,   20,  20,
-     20,  30,  10,  0,   0,   10,  30,  20},
-};
-
-constexpr int KING_ENDGAME[64] = {
-    -50, -40, -30, -20, -20, -30, -40, -50,
-    -30, -20, -10, 0,   0,   -10, -20, -30,
-    -30, -10, 20,  30,  30,  20,  -10, -30,
-    -30, -10, 30,  40,  40,  30,  -10, -30,
-    -30, -10, 30,  40,  40,  30,  -10, -30,
-    -30, -10, 20,  30,  30,  20,  -10, -30,
-    -30, -30, 0,   0,   0,   0,   -30, -30,
-    -50, -30, -30, -30, -30, -30, -30, -50};
-
-inline int typeIndex(PieceType pt) { return static_cast<int>(pt.internal()); }
-
-// Score from the point of view of the side to move (positive = good for them).
-inline int evaluate(const Board& board) {
-    int score = 0;
-    int phase = 0;
-    int kingMg[2] = {0, 0};
-    int kingEg[2] = {0, 0};
-
-    for (int c = 0; c < 2; ++c) {
-        const Color color = (c == 0) ? Color(Color::WHITE) : Color(Color::BLACK);
-        const int sign    = (c == 0) ? 1 : -1;
-
-        for (int pt = 0; pt < 5; ++pt) {
-            Bitboard bb = board.pieces(PieceType(static_cast<PieceType::underlying>(pt)), color);
-            const int count = bb.count();
-
-            if (pt == 1 || pt == 2) phase += count;
-            if (pt == 3) phase += 2 * count;
-            if (pt == 4) phase += 4 * count;
-            if (pt == 2 && count >= 2) score += sign * 30;  // bishop pair
-
-            while (!bb.empty()) {
-                const int sq  = bb.pop();
-                const int idx = (c == 0) ? (sq ^ 56) : sq;
-                score += sign * (PIECE_VALUE[pt] + PST[pt][idx]);
-            }
-        }
-
-        const int ksq = board.kingSq(color).index();
-        const int kidx = (c == 0) ? (ksq ^ 56) : ksq;
-        kingMg[c] = PST[5][kidx];
-        kingEg[c] = KING_ENDGAME[kidx];
-    }
-
-    if (phase > 24) phase = 24;
-    const int kingWhite = (kingMg[0] * phase + kingEg[0] * (24 - phase)) / 24;
-    const int kingBlack = (kingMg[1] * phase + kingEg[1] * (24 - phase)) / 24;
-    score += kingWhite - kingBlack;
-
-    const int stmScore = (board.sideToMove() == Color::WHITE) ? score : -score;
-    return stmScore + 10;  // small bonus for having the move
+// All output goes through here, so lines from two threads never get mixed.
+inline void out(const std::string& text) {
+    static std::mutex outputMutex;
+    std::lock_guard<std::mutex> lock(outputMutex);
+    std::cout << text << std::endl;
 }
 
-// ---------------------------------------------------------------------------
-// Search
-// ---------------------------------------------------------------------------
-
 struct Limits {
-    int depth        = 0;     // 0 = not set
+    int depth          = 0;   // 0 = not set
     long long movetime = -1;  // milliseconds, -1 = not set
-    long long wtime  = -1;
-    long long btime  = -1;
-    long long winc   = 0;
-    long long binc   = 0;
-    int movestogo    = 0;
-    bool infinite    = false;
+    long long wtime    = -1;
+    long long btime    = -1;
+    long long winc     = 0;
+    long long binc     = 0;
+    int movestogo      = 0;
+    bool infinite      = false;
 };
 
 enum Bound : std::uint8_t { BOUND_NONE = 0, BOUND_EXACT = 1, BOUND_LOWER = 2, BOUND_UPPER = 3 };
 
 struct TTEntry {
-    std::uint64_t key   = 0;
-    std::int16_t score  = 0;
-    std::uint16_t move  = 0;
-    std::int8_t depth   = 0;
-    std::uint8_t bound  = BOUND_NONE;
+    std::uint64_t key  = 0;
+    std::int16_t score = 0;
+    std::uint16_t move = 0;
+    std::int8_t depth  = 0;
+    std::uint8_t bound = BOUND_NONE;
 };
 
 class Searcher {
    public:
-    Searcher() : tt_(TT_SIZE) { clearAll(); }
+    Searcher() : tt_(DEFAULT_TT_ENTRIES), ttMask_(DEFAULT_TT_ENTRIES - 1) { clearAll(); }
 
     void newGame() { clearAll(); }
 
+    // Ask a running search to finish as soon as possible (safe to call from another thread).
+    void requestStop() { stopRequested_ = true; }
+    void clearStop() { stopRequested_ = false; }
+
+    // Size of the transposition table in megabytes (call only when no search is running).
+    void setHashMB(int mb) {
+        mb = std::max(1, std::min(mb, 1024));
+        const std::size_t entries = (static_cast<std::size_t>(mb) * 1024 * 1024) / sizeof(TTEntry);
+        std::size_t size          = 1;
+        while (size * 2 <= entries) size *= 2;
+        tt_.assign(size, TTEntry());
+        ttMask_ = size - 1;
+    }
+
     // Returns the best move in UCI text form ("e2e4"), or "0000" if there is none.
-    std::string think(Board& board, const Limits& limits) {
+    std::string think(Board board, const Limits& limits) {
         using namespace std::chrono;
         start_   = steady_clock::now();
         nodes_   = 0;
@@ -194,13 +98,24 @@ class Searcher {
 
         Movelist rootMoves;
         movegen::legalmoves(rootMoves, board);
-        if (rootMoves.empty()) return "0000";
+        if (rootMoves.empty()) {
+            waitIfInfinite(limits);
+            return "0000";
+        }
 
         Move best     = rootMoves[0];
         rootPrevBest_ = best;
-        int lastScore = 0;
+
+        const bool analysis = limits.infinite || limits.depth > 0;
+        if (rootMoves.size() == 1 && !analysis) return uci::moveToUci(best);  // forced move: no thinking
+
+        Move previousBest       = Move(Move::NO_MOVE);
+        int stable              = 0;  // how many rounds in a row the best move stayed the same
 
         for (int depth = 1; depth <= maxDepth; ++depth) {
+            if (depth > 1 && stopRequested_.load()) break;
+
+            const long long iterationStart = elapsedMs();
             rootBest_ = Move(Move::NO_MOVE);
             canStop_  = depth > 1;
 
@@ -213,31 +128,43 @@ class Searcher {
 
             best          = rootBest_;
             rootPrevBest_ = best;
-            lastScore     = score;
             printInfo(depth, score, best);
 
-            const long long elapsed = elapsedMs();
-            if (softMs > 0 && elapsed * 2 >= softMs) break;
-            if (std::abs(score) >= MATE_BOUND && depth >= (MATE - std::abs(score)) + 1) break;
-        }
-        (void)lastScore;
+            const long long now           = elapsedMs();
+            const long long lastRoundMs   = std::max(1LL, now - iterationStart);
+            stable                        = (best == previousBest) ? stable + 1 : 0;
+            previousBest                  = best;
 
+            if (softMs > 0) {
+                // The next round usually takes about 2 to 3 times longer than the last one.
+                const long long predictedEnd = now + lastRoundMs * 5 / 2;
+                if (predictedEnd > softMs) break;
+                if (stable >= 4 && depth >= 8 && predictedEnd > softMs / 2) break;  // easy move
+            }
+            if (!limits.infinite && std::abs(score) >= MATE_BOUND &&
+                depth >= (MATE - std::abs(score)) + 1)
+                break;
+        }
+
+        waitIfInfinite(limits);
         return uci::moveToUci(best);
     }
 
    private:
-    static constexpr std::size_t TT_SIZE = 1 << 21;  // about 32 MB
+    static constexpr std::size_t DEFAULT_TT_ENTRIES = 1 << 21;  // 32 MB
 
     std::vector<TTEntry> tt_;
+    std::size_t ttMask_;
     Move killers_[MAX_PLY + 2][2];
     int history_[2 * 64 * 64];
 
     std::chrono::steady_clock::time_point start_;
-    long long nodes_  = 0;
-    bool stopped_     = false;
-    bool canStop_     = false;
-    long long hardMs_ = -1;
-    Move rootBest_    = Move(Move::NO_MOVE);
+    long long nodes_   = 0;
+    bool stopped_      = false;
+    bool canStop_      = false;
+    long long hardMs_  = -1;
+    std::atomic<bool> stopRequested_{false};
+    Move rootBest_     = Move(Move::NO_MOVE);
     Move rootPrevBest_ = Move(Move::NO_MOVE);
 
     void clearAll() {
@@ -246,59 +173,69 @@ class Searcher {
         std::fill(std::begin(history_), std::end(history_), 0);
     }
 
+    // "go infinite" must not print a move until the user says "stop".
+    void waitIfInfinite(const Limits& limits) const {
+        if (!limits.infinite) return;
+        while (!stopRequested_.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+
     long long elapsedMs() const {
         using namespace std::chrono;
         return duration_cast<milliseconds>(steady_clock::now() - start_).count();
     }
 
     void checkTime() {
-        if (canStop_ && hardMs_ >= 0 && elapsedMs() >= hardMs_) stopped_ = true;
+        if (!canStop_) return;
+        if (stopRequested_.load()) {
+            stopped_ = true;
+            return;
+        }
+        if (hardMs_ >= 0 && elapsedMs() >= hardMs_) stopped_ = true;
     }
 
-    // Decides how much time we may use. softMs: do not start a new depth after
-    // about half of it. hardMs_: stop immediately.
+    // softMs: the time we plan to use; we do not start a round that would run past it.
+    // hardMs_: absolute limit, the search is cut off immediately.
     void allocateTime(const Board& board, const Limits& lim, long long& softMs, int& maxDepth) {
         if (lim.depth > 0) maxDepth = std::min(lim.depth, MAX_PLY - 1);
 
         if (lim.movetime >= 0) {
-            hardMs_ = std::max(1LL, lim.movetime - 20);
+            hardMs_ = std::max(1LL, lim.movetime - 20);  // use all of the given time
             return;
         }
+        if (lim.infinite) return;  // no limit, waits for "stop"
 
-        const bool white         = board.sideToMove() == Color::WHITE;
+        const bool white          = board.sideToMove() == Color::WHITE;
         const long long remaining = white ? lim.wtime : lim.btime;
         const long long inc       = white ? lim.winc : lim.binc;
 
         if (remaining >= 0) {
             const int moves     = lim.movestogo > 0 ? std::min(lim.movestogo, 40) : 30;
             long long allocated = remaining / moves + inc * 3 / 4;
-            long long cap       = remaining / 2;
-            allocated           = std::max(10LL, std::min(allocated, cap));
+            allocated           = std::min(allocated, remaining / 3);
+            allocated           = std::max(5LL, allocated);
             softMs              = allocated;
-            hardMs_             = std::max(10LL, std::min(allocated * 3, cap) - 20);
+            hardMs_             = std::max(10LL, std::min(allocated * 3 / 2, remaining / 2) - 20);
             return;
         }
 
         if (lim.depth > 0) return;  // fixed depth, no clock
-
-        // "go infinite" or "go" without parameters: we cannot be stopped yet
-        // (no "stop" support in this version), so use a fixed safe time.
-        hardMs_ = lim.infinite ? 10000 : 1000;
+        hardMs_ = 1000;             // plain "go" without parameters
     }
 
     void printInfo(int depth, int score, const Move& best) const {
         const long long ms  = std::max(1LL, elapsedMs());
         const long long nps = nodes_ * 1000 / ms;
-        std::cout << "info depth " << depth << " score ";
+        std::ostringstream line;
+        line << "info depth " << depth << " score ";
         if (std::abs(score) >= MATE_BOUND) {
             const int plies = MATE - std::abs(score);
             const int moves = (plies + 1) / 2;
-            std::cout << "mate " << (score > 0 ? moves : -moves);
+            line << "mate " << (score > 0 ? moves : -moves);
         } else {
-            std::cout << "cp " << score;
+            line << "cp " << score;
         }
-        std::cout << " nodes " << nodes_ << " nps " << nps << " time " << ms << " pv "
-                  << uci::moveToUci(best) << std::endl;
+        line << " nodes " << nodes_ << " nps " << nps << " time " << ms << " pv " << uci::moveToUci(best);
+        out(line.str());
     }
 
     // --- transposition table helpers ---
@@ -322,7 +259,7 @@ class Searcher {
     }
 
     int captureScore(const Board& board, const Move& m) const {
-        const int victim = (m.typeOf() == Move::ENPASSANT) ? 0 : typeIndex(board.at<PieceType>(m.to()));
+        const int victim   = (m.typeOf() == Move::ENPASSANT) ? 0 : typeIndex(board.at<PieceType>(m.to()));
         const int attacker = typeIndex(board.at<PieceType>(m.from()));
         return 100000 + PIECE_VALUE[victim] * 10 - PIECE_VALUE[attacker] / 10;
     }
@@ -407,8 +344,8 @@ class Searcher {
     int negamax(Board& board, int depth, int alpha, int beta, int ply, bool allowNull) {
         if (stopped_) return 0;
 
-        const bool root   = (ply == 0);
-        const bool pvNode = (beta - alpha) > 1;
+        const bool root    = (ply == 0);
+        const bool pvNode  = (beta - alpha) > 1;
         const bool inCheck = board.inCheck();
 
         if (!root) {
@@ -427,7 +364,7 @@ class Searcher {
         if ((++nodes_ & 2047) == 0) checkTime();
 
         const std::uint64_t key = board.hash();
-        TTEntry& entry          = tt_[key & (TT_SIZE - 1)];
+        TTEntry& entry          = tt_[key & ttMask_];
         Move ttMove             = Move(Move::NO_MOVE);
 
         if (entry.key == key && entry.bound != BOUND_NONE) {
@@ -463,8 +400,8 @@ class Searcher {
             scores[i] = scoreMove(board, moves[i], ttMove, ply);
         }
 
-        int bestScore   = -INF;
-        Move bestMove   = Move(Move::NO_MOVE);
+        int bestScore       = -INF;
+        Move bestMove       = Move(Move::NO_MOVE);
         const int origAlpha = alpha;
 
         for (int i = 0; i < n; ++i) {
