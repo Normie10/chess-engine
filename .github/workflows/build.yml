@@ -20,6 +20,9 @@ jobs:
       - name: Run the search tests
         run: bash tests/search_tests.sh
 
+      - name: Run the UCI and clock tests
+        run: bash tests/uci_tests.sh
+
       - name: Save the engine file
         uses: actions/upload-artifact@v4
         with:
